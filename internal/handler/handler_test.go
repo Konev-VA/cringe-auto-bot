@@ -420,6 +420,16 @@ func TestMentionsMercedes(t *testing.T) {
 		"мерсам",
 		"мерсами",
 		"о мерсах",
+		"мэрс",
+		"продаю мэрса",
+		"подъехал на Мэрсу",
+		"горжусь мэрсом",
+		"на мэрсе",
+		"мэрсы",
+		"запчасти для мэрсов",
+		"мэрсам",
+		"мэрсами",
+		"о мэрсах",
 	} {
 		if !mentionsMercedes(text) {
 			t.Errorf("mentionsMercedes(%q) = false, want true", text)
@@ -441,6 +451,7 @@ func TestHandleMessageSendsVoiceForMercedes(t *testing.T) {
 		"запчасти для МЕРСЕДЕСОВ",
 		"Mercedes-Benz W124",
 		"продаю мерса",
+		"продаю мэрса",
 	} {
 		t.Run(text, func(t *testing.T) {
 			h, fake := newTestHandler(t, stubExtractor{})
