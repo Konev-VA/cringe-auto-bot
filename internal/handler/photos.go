@@ -22,14 +22,15 @@ const (
 	photoUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-// photoFile — скачанный снимок: имя нужно Telegram для multipart-загрузки.
-type photoFile struct {
+// uploadFile — файл для multipart-загрузки: имя нужно Telegram для
+// multipart-загрузки, а data переиспользуется между повторными попытками.
+type uploadFile struct {
 	name string
 	data []byte
 	off  int
 }
 
-func (p *photoFile) Read(b []byte) (int, error) {
+func (p *uploadFile) Read(b []byte) (int, error) {
 	if p.off >= len(p.data) {
 		return 0, io.EOF
 	}
@@ -38,12 +39,12 @@ func (p *photoFile) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-func (p *photoFile) Name() string { return p.name }
+func (p *uploadFile) Name() string { return p.name }
 
 // inputFile отдаёт свежий reader: тело запроса вычитывается целиком, а на
 // повторной попытке отправки нужен новый.
-func (p *photoFile) inputFile() telego.InputFile {
-	return telego.InputFile{File: &photoFile{name: p.name, data: p.data}}
+func (p *uploadFile) inputFile() telego.InputFile {
+	return telego.InputFile{File: &uploadFile{name: p.name, data: p.data}}
 }
 
 // downloadPhotos скачивает снимки по ссылкам, сохраняя порядок. Сбой отдельного
@@ -52,8 +53,8 @@ func (p *photoFile) inputFile() telego.InputFile {
 // Загружать байты, а не отдавать Telegram ссылки, приходится из-за
 // WEBPAGE_CURL_FAILED: серверы Telegram не могут вытянуть снимок с CDN
 // объявлений, и без этого падает вся отправка.
-func (h *Handler) downloadPhotos(ctx context.Context, urls []string) []*photoFile {
-	files := make([]*photoFile, len(urls))
+func (h *Handler) downloadPhotos(ctx context.Context, urls []string) []*uploadFile {
+	files := make([]*uploadFile, len(urls))
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, photoDownloads)
@@ -74,7 +75,7 @@ func (h *Handler) downloadPhotos(ctx context.Context, urls []string) []*photoFil
 	}
 	wg.Wait()
 
-	kept := make([]*photoFile, 0, len(files))
+	kept := make([]*uploadFile, 0, len(files))
 	for _, f := range files {
 		if f != nil {
 			kept = append(kept, f)
@@ -83,7 +84,7 @@ func (h *Handler) downloadPhotos(ctx context.Context, urls []string) []*photoFil
 	return kept
 }
 
-func (h *Handler) fetchPhoto(ctx context.Context, raw string, idx int) (*photoFile, error) {
+func (h *Handler) fetchPhoto(ctx context.Context, raw string, idx int) (*uploadFile, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return nil, err
@@ -115,5 +116,5 @@ func (h *Handler) fetchPhoto(ctx context.Context, raw string, idx int) (*photoFi
 		return nil, fmt.Errorf("photo %s: not an image (%s)", raw, kind)
 	}
 
-	return &photoFile{name: fmt.Sprintf("photo-%d.jpg", idx+1), data: data}, nil
+	return &uploadFile{name: fmt.Sprintf("photo-%d.jpg", idx+1), data: data}, nil
 }

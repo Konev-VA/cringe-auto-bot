@@ -55,12 +55,20 @@ func (h *Handler) HandleMessage(ctx *telegohandler.Context, msg telego.Message) 
 		text, entities = msg.Caption, msg.CaptionEntities
 	}
 
+	base := context.WithoutCancel(ctx)
+	if mentionsMercedes(text) {
+		h.sem <- struct{}{}
+		go func() {
+			defer func() { <-h.sem }()
+			h.sendVoice(base, msg.Chat.ID, msg.MessageID)
+		}()
+	}
+
 	urls := listing.ExtractURLs(text, entities, maxURLsPerMessage)
 	if len(urls) == 0 {
 		return nil
 	}
 
-	base := context.WithoutCancel(ctx)
 	for _, raw := range urls {
 		h.sem <- struct{}{}
 		go func() {

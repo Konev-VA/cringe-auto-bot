@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -392,6 +393,109 @@ func TestProcessIgnoresNonListingLinks(t *testing.T) {
 
 	if got := fake.sent(); len(got) != 0 {
 		t.Fatalf("bot answered non-listing links: %v", got)
+	}
+}
+
+// fakeContext собирает минимальный telegohandler.Context для прямого вызова
+// HandleMessage.
+func fakeContext() *telegohandler.Context {
+	return (&telegohandler.Context{}).WithContext(context.Background())
+}
+
+func TestMentionsMercedes(t *testing.T) {
+	for _, text := range []string{
+		"мерседес",
+		"Продаю Мерседеса",
+		"запчасти для МЕРСЕДЕСОВ",
+		"катался на мерседесом",
+		"mercedes",
+		"Mercedes-Benz W124",
+	} {
+		if !mentionsMercedes(text) {
+			t.Errorf("mentionsMercedes(%q) = false, want true", text)
+		}
+	}
+	for _, text := range []string{"мерс", "тойота", "mersedez", ""} {
+		if mentionsMercedes(text) {
+			t.Errorf("mentionsMercedes(%q) = true, want false", text)
+		}
+	}
+}
+
+// TestHandleMessageSendsVoiceForMercedes проверяет полный путь апдейта:
+// упоминание Mercedes → голосовое в ответ на сообщение.
+func TestHandleMessageSendsVoiceForMercedes(t *testing.T) {
+	for _, text := range []string{
+		"мерседес",
+		"Продаю Мерседеса",
+		"запчасти для МЕРСЕДЕСОВ",
+		"Mercedes-Benz W124",
+	} {
+		t.Run(text, func(t *testing.T) {
+			h, fake := newTestHandler(t, stubExtractor{})
+			err := h.HandleMessage(fakeContext(), telego.Message{
+				MessageID: 42,
+				Chat:      telego.Chat{ID: -100, Type: "group"},
+				Text:      text,
+			})
+			if err != nil {
+				t.Fatalf("handle message: %v", err)
+			}
+
+			req := fake.next(t)
+			if req.Method != "sendVoice" {
+				t.Fatalf("method = %q, want sendVoice", req.Method)
+			}
+			if chat := req.field("chat_id"); chat != "-100" {
+				t.Errorf("chat_id = %q, want -100", chat)
+			}
+			if reply := req.field("reply_parameters"); !strings.Contains(reply, `"message_id":42`) {
+				t.Errorf("reply_parameters = %q, want message_id 42", reply)
+			}
+			voice := req.Files["voice"]
+			if len(voice) != len(cheriCheriLady) || !bytes.Equal(voice, cheriCheriLady) {
+				t.Errorf("voice = %d bytes, want embedded track (%d bytes)", len(voice), len(cheriCheriLady))
+			}
+		})
+	}
+}
+
+// TestHandleMessageSendsVoiceForCaption проверяет, что подпись под фото тоже
+// засчитывается за упоминание.
+func TestHandleMessageSendsVoiceForCaption(t *testing.T) {
+	h, fake := newTestHandler(t, stubExtractor{})
+	err := h.HandleMessage(fakeContext(), telego.Message{
+		MessageID: 7,
+		Chat:      telego.Chat{ID: -100, Type: "group"},
+		Caption:   "вот мой мерседес",
+	})
+	if err != nil {
+		t.Fatalf("handle message: %v", err)
+	}
+
+	req := fake.next(t)
+	if req.Method != "sendVoice" {
+		t.Fatalf("method = %q, want sendVoice", req.Method)
+	}
+	if reply := req.field("reply_parameters"); !strings.Contains(reply, `"message_id":7`) {
+		t.Errorf("reply_parameters = %q, want message_id 7", reply)
+	}
+}
+
+// TestHandleMessageIgnoresOtherWords проверяет, что без упоминания Mercedes
+// бот молчит.
+func TestHandleMessageIgnoresOtherWords(t *testing.T) {
+	h, fake := newTestHandler(t, stubExtractor{})
+	err := h.HandleMessage(fakeContext(), telego.Message{
+		MessageID: 42,
+		Chat:      telego.Chat{ID: -100, Type: "group"},
+		Text:      "продаю тойоту",
+	})
+	if err != nil {
+		t.Fatalf("handle message: %v", err)
+	}
+	if got := fake.sent(); len(got) != 0 {
+		t.Fatalf("bot answered a message without Mercedes: %v", got)
 	}
 }
 
