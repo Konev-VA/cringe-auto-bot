@@ -410,12 +410,22 @@ func TestMentionsMercedes(t *testing.T) {
 		"катался на мерседесом",
 		"mercedes",
 		"Mercedes-Benz W124",
+		"мерс",
+		"продаю мерса",
+		"подъехал на Мерсу",
+		"горжусь мерсом",
+		"на мерсе",
+		"мерсы",
+		"запчасти для мерсов",
+		"мерсам",
+		"мерсами",
+		"о мерсах",
 	} {
 		if !mentionsMercedes(text) {
 			t.Errorf("mentionsMercedes(%q) = false, want true", text)
 		}
 	}
-	for _, text := range []string{"мерс", "тойота", "mersedez", ""} {
+	for _, text := range []string{"тойота", "mersedez", "", "коммерсант", "мерси", "мероприятие"} {
 		if mentionsMercedes(text) {
 			t.Errorf("mentionsMercedes(%q) = true, want false", text)
 		}
@@ -430,6 +440,7 @@ func TestHandleMessageSendsVoiceForMercedes(t *testing.T) {
 		"Продаю Мерседеса",
 		"запчасти для МЕРСЕДЕСОВ",
 		"Mercedes-Benz W124",
+		"продаю мерса",
 	} {
 		t.Run(text, func(t *testing.T) {
 			h, fake := newTestHandler(t, stubExtractor{})
