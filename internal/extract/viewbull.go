@@ -31,6 +31,10 @@ const (
 	// карточке бесполезны и вытесняют остальные характеристики.
 	viewbullMaxSpecValue = 120
 	viewbullAttempt      = 25 * time.Second
+	// viewbullHTTPAttempt — сколько ждём обычный HTTP до перехода на браузер.
+	// Антибот площадки умеет не отвечать вовсе: без своего предела такой
+	// запрос съедает весь лимит вызывающего и до браузера дело не доходит.
+	viewbullHTTPAttempt = 15 * time.Second
 )
 
 // viewbullSite — то, чем площадки на движке viewbull отличаются друг от друга:
@@ -101,9 +105,8 @@ func newViewbull(client *http.Client, browser *Browser, site viewbullSite) *View
 }
 
 func (v *Viewbull) Extract(ctx context.Context, u *url.URL) (*listing.Listing, error) {
-	body, blocked, err := v.fetchHTTP(ctx, u.String())
-	switch {
-	case err == nil && !blocked:
+	body, blocked, httpErr := v.fetchHTTP(ctx, u.String())
+	if httpErr == nil && !blocked {
 		l, err := parseViewbull(body, u.String(), v.site)
 		if err == nil {
 			return l, nil
@@ -111,16 +114,28 @@ func (v *Viewbull) Extract(ctx context.Context, u *url.URL) (*listing.Listing, e
 		if !errors.Is(err, ErrNoData) {
 			return nil, err
 		}
-	case err != nil:
-		return nil, err
 	}
 
-	// Страница проверки или разметка без данных: пробуем настоящий браузер.
+	// Проверка, зависшее соединение или обрыв: для площадок на viewbull это
+	// один и тот же антибот, и браузер обычно проходит там, где обычный
+	// запрос молчит. Отмену вызывающего не переигрываем.
+	if ctx.Err() != nil {
+		if httpErr != nil {
+			return nil, httpErr
+		}
+		return nil, ctx.Err()
+	}
 	if v.browser == nil {
+		if httpErr != nil {
+			return nil, httpErr
+		}
 		return nil, fmt.Errorf("%s: %w", v.site.name, ErrBlocked)
 	}
 	html, err := v.fetchBrowser(ctx, u.String())
 	if err != nil {
+		if httpErr != nil {
+			return nil, fmt.Errorf("%s: браузер: %w (http: %v)", v.site.name, err, httpErr)
+		}
 		return nil, err
 	}
 	return parseViewbull([]byte(html), u.String(), v.site)
@@ -128,6 +143,13 @@ func (v *Viewbull) Extract(ctx context.Context, u *url.URL) (*listing.Listing, e
 
 // fetchHTTP качает страницу. blocked=true означает проверку площадки (/verify).
 func (v *Viewbull) fetchHTTP(ctx context.Context, raw string) (body []byte, blocked bool, err error) {
+	timeout := attemptTimeout(ctx, viewbullHTTPAttempt)
+	if timeout <= 0 {
+		return nil, false, fmt.Errorf("%s: %w", v.site.name, ctx.Err())
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, raw, nil)
 	if err != nil {
 		return nil, false, fmt.Errorf("%s: %w", v.site.name, err)
@@ -157,19 +179,26 @@ func (v *Viewbull) fetchHTTP(ctx context.Context, raw string) (body []byte, bloc
 
 // fetchBrowser открывает страницу в Chromium и отдаёт готовый HTML.
 func (v *Viewbull) fetchBrowser(ctx context.Context, raw string) (string, error) {
+	timeout := attemptTimeout(ctx, viewbullAttempt)
+	if timeout <= 0 {
+		return "", fmt.Errorf("%s: %w", v.site.name, ctx.Err())
+	}
 	tabCtx, tabCancel := v.browser.newTab()
 	defer tabCancel()
 
-	ctx, cancel := context.WithTimeout(tabCtx, viewbullAttempt)
+	runCtx, cancel := context.WithTimeout(tabCtx, timeout)
 	defer cancel()
+	// Отмена вызывающего (остановка бота) рвёт вкладку, не дожидаясь таймаута.
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
 
-	if err := chromedp.Do(ctx, chromedp.Navigate(raw)); err != nil {
+	if err := chromedp.Do(runCtx, chromedp.Navigate(raw)); err != nil {
 		return "", fmt.Errorf("%s: %w", v.site.name, err)
 	}
 
 	// Площадка уводит на /verify с ALTCHA: headless её не проходит, поэтому не
 	// ждём впустую весь таймаут, а сразу сообщаем, что площадка закрыта.
-	challenged, err := chromedp.Run(ctx, chromedp.Evaluate[bool](
+	challenged, err := chromedp.Run(runCtx, chromedp.Evaluate[bool](
 		`!!document.querySelector('altcha-widget') || location.pathname.startsWith('/verify')`))
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", v.site.name, err)
@@ -178,10 +207,10 @@ func (v *Viewbull) fetchBrowser(ctx context.Context, raw string) (string, error)
 		return "", fmt.Errorf("%s: проверка браузера: %w", v.site.name, ErrBlocked)
 	}
 
-	if err := chromedp.Do(ctx, chromedp.WaitReady(chromedp.CSS(`[data-field="subject"]`))); err != nil {
+	if err := chromedp.Do(runCtx, chromedp.WaitReady(chromedp.CSS(`[data-field="subject"]`))); err != nil {
 		return "", fmt.Errorf("%s: %w", v.site.name, err)
 	}
-	html, err := chromedp.Run(ctx, chromedp.OuterHTML("html"))
+	html, err := chromedp.Run(runCtx, chromedp.OuterHTML("html"))
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", v.site.name, err)
 	}
