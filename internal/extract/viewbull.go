@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -86,6 +87,10 @@ type Viewbull struct {
 	client  *http.Client
 	browser *Browser
 	site    viewbullSite
+	// blocked — площадка уже отдала проверку на обычный HTTP. На этом IP она
+	// будет отдавать её и дальше: лишний заход только тратит бюджет запроса,
+	// который нужен браузеру.
+	blocked atomic.Bool
 }
 
 // NewBaza создаёт экстрактор baza.drom.ru. browser может быть nil — тогда
@@ -116,14 +121,24 @@ func newViewbull(client *http.Client, browser *Browser, site viewbullSite) *View
 }
 
 func (v *Viewbull) Extract(ctx context.Context, u *url.URL) (*listing.Listing, error) {
-	body, blocked, httpErr := v.fetchHTTP(ctx, u.String())
-	if httpErr == nil && !blocked {
-		l, err := parseViewbull(body, u.String(), v.site)
-		if err == nil {
-			return l, nil
+	var (
+		body    []byte
+		blocked bool
+		httpErr error
+	)
+	if !v.blocked.Load() {
+		body, blocked, httpErr = v.fetchHTTP(ctx, u.String())
+		if httpErr == nil && !blocked {
+			l, err := parseViewbull(body, u.String(), v.site)
+			if err == nil {
+				return l, nil
+			}
+			if !errors.Is(err, ErrNoData) {
+				return nil, err
+			}
 		}
-		if !errors.Is(err, ErrNoData) {
-			return nil, err
+		if blocked || errors.Is(httpErr, ErrBlocked) {
+			v.blocked.Store(true)
 		}
 	}
 
@@ -228,6 +243,7 @@ type viewbullPage struct {
 	Challenge bool   `json:"challenge"` // страница проверки или виджет ALTCHA
 	Widget    bool   `json:"widget"`    // на странице есть <altcha-widget>
 	State     string `json:"state"`     // состояние виджета ALTCHA
+	Submit    bool   `json:"submit"`    // форму проверки уже можно отправлять
 	Captcha   bool   `json:"captcha"`   // вместо ALTCHA отдана reCAPTCHA
 	Title     string `json:"title"`
 	URL       string `json:"url"`
@@ -242,11 +258,15 @@ const viewbullPageJS = `(() => {
   try { state = widget && typeof widget.getState === 'function' ? widget.getState() : ''; } catch (e) {}
   const path = location.pathname;
   const form = document.querySelector('#grecap-form, form[action*="u="]');
+  const button = document.querySelector('#send-button');
   return {
     ready: !!document.querySelector('[data-field="subject"], [data-bulletin-price]'),
     challenge: !!widget || path.startsWith('/verify') || path.startsWith('/set/sentinel') || !!form,
     widget: !!widget,
     state: state || '',
+    // Кнопка «Продолжить» включается обработчиком statechange уже после
+    // verified: до этого payload виджета в форму ещё не попал.
+    submit: !!form && (!button || !button.disabled),
     captcha: !!document.querySelector('script[src*="recaptcha"], .g-recaptcha, iframe[src*="recaptcha"]'),
     title: document.title,
     url: location.href,
@@ -268,15 +288,21 @@ const viewbullSolveJS = `(() => {
   return 'wait';
 })()`
 
-// viewbullSubmitJS отправляет форму проверки — то же, что нажать «Продолжить»
-// после подтверждения. Кнопка до подтверждения disabled, поэтому шлём форму
-// напрямую: скрытые поля и payload виджета уже внутри неё.
+// viewbullSubmitJS отправляет форму проверки — то же, что нажать «Продолжить».
+// Кнопка включается только после того, как виджет положил payload в форму,
+// поэтому при выключенной кнопке не спешим.
 const viewbullSubmitJS = `(() => {
+  const button = document.querySelector('#send-button');
+  if (button) {
+    if (button.disabled) return 'wait';
+    button.click();
+    return 'click';
+  }
   const form = document.querySelector('#grecap-form, form[action*="u="]');
-  if (!form) return false;
+  if (!form) return 'none';
   if (typeof form.requestSubmit === 'function') form.requestSubmit();
   else form.submit();
-  return true;
+  return 'submit';
 })()`
 
 // passChallenge ждёт страницу объявления. Площадка уводит подозрительный
@@ -298,7 +324,8 @@ func (v *Viewbull) passChallenge(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			if challenged {
-				return fmt.Errorf("%s: проверка браузера: %w", v.site.name, ErrBlocked)
+				return fmt.Errorf("%s: проверка браузера (%q %s, state=%q): %q: %w",
+					v.site.name, last.Title, last.URL, last.State, last.Text, ErrBlocked)
 			}
 			// Без проверки страница просто не открылась: в ошибку кладём, что
 			// именно показал браузер, иначе причину не видно в логе.
@@ -328,9 +355,10 @@ func (v *Viewbull) passChallenge(ctx context.Context) error {
 		case page.State == "code":
 			// ALTCHA просит код с картинки или аудио — автоматически не решить.
 			return fmt.Errorf("%s: проверка браузера: код-задача: %w", v.site.name, ErrBlocked)
-		case page.State == "verified":
-			// Подтверждение получено — отправляем форму сразу, не выжидая
-			// паузу; повторяем POST, только если страница не сменилась.
+		case page.State == "verified" && page.Submit:
+			// Подтверждение получено и кнопка «Продолжить» включена — значит,
+			// payload уже в форме. Отправляем сразу, не выжидая паузу;
+			// повторяем POST, только если страница не сменилась.
 			if !submitted || time.Since(acted) >= viewbullChallengeStep {
 				submitted = true
 				acted = time.Now()
