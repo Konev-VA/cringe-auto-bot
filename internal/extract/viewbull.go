@@ -18,6 +18,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/chromedp/cdproto/cdp"
+	"github.com/chromedp/cdproto/page"
 	"github.com/chromedp/chromedp"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/transform"
@@ -203,6 +205,23 @@ func (v *Viewbull) fetchHTTP(ctx context.Context, raw string) (body []byte, bloc
 	return body, false, nil
 }
 
+// viewbullNavigate отправляет Page.navigate, не дожидаясь события load. У
+// страниц с проверкой и внешними счётчиками load может не наступить вовсе, а
+// разметка объявления или виджета появляется задолго до него: ждём её
+// опросом, а не загрузку всех ресурсов.
+func viewbullNavigate(raw string) chromedp.Action[chromedp.Void] {
+	return func(ctx context.Context, t *chromedp.Target) (chromedp.Void, error) {
+		res, err := cdp.Call(ctx, t, page.Navigate, page.NavigateParams{URL: raw})
+		if err != nil {
+			return struct{}{}, err
+		}
+		if res.ErrorText != "" {
+			return struct{}{}, errors.New(res.ErrorText)
+		}
+		return struct{}{}, nil
+	}
+}
+
 // fetchBrowser открывает страницу в Chromium и отдаёт готовый HTML.
 func (v *Viewbull) fetchBrowser(ctx context.Context, raw string) (string, error) {
 	timeout := attemptTimeout(ctx, viewbullAttempt)
@@ -218,8 +237,8 @@ func (v *Viewbull) fetchBrowser(ctx context.Context, raw string) (string, error)
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 
-	if err := chromedp.Do(runCtx, chromedp.Navigate(raw)); err != nil {
-		return "", fmt.Errorf("%s: %w", v.site.name, err)
+	if err := chromedp.Do(runCtx, viewbullNavigate(raw)); err != nil {
+		return "", fmt.Errorf("%s: переход %s: %w", v.site.name, raw, err)
 	}
 
 	if err := v.passChallenge(runCtx); err != nil {
