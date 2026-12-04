@@ -41,6 +41,11 @@ const (
 	// повторный клик по виджету или отправку формы раньше этого срока не
 	// делаем, чтобы не запускать proof-of-work и POST заново.
 	viewbullChallengeStep = 3 * time.Second
+	// viewbullChallengeStuck — сколько ждём виджет ALTCHA на странице проверки.
+	// Разметка /verify приходит вместе с HTML, поэтому виджет, которого нет
+	// через этот срок, уже не появится: страница отдала другую проверку
+	// (reCAPTCHA или заглушку), которую автоматически не пройти.
+	viewbullChallengeStuck = 10 * time.Second
 )
 
 // viewbullSite — то, чем площадки на движке viewbull отличаются друг от друга:
@@ -220,9 +225,13 @@ func (v *Viewbull) fetchBrowser(ctx context.Context, raw string) (string, error)
 // показывает проверку браузера.
 type viewbullPage struct {
 	Ready     bool   `json:"ready"`     // разметка объявления на месте
-	Challenge bool   `json:"challenge"` // страница /verify или виджет ALTCHA
+	Challenge bool   `json:"challenge"` // страница проверки или виджет ALTCHA
+	Widget    bool   `json:"widget"`    // на странице есть <altcha-widget>
 	State     string `json:"state"`     // состояние виджета ALTCHA
 	Captcha   bool   `json:"captcha"`   // вместо ALTCHA отдана reCAPTCHA
+	Title     string `json:"title"`
+	URL       string `json:"url"`
+	Text      string `json:"text"` // начало текста страницы — для диагностики
 }
 
 // viewbullPageJS снимает состояние страницы. Виджет держит состояние в
@@ -231,11 +240,17 @@ const viewbullPageJS = `(() => {
   const widget = document.querySelector('altcha-widget');
   let state = '';
   try { state = widget && typeof widget.getState === 'function' ? widget.getState() : ''; } catch (e) {}
+  const path = location.pathname;
+  const form = document.querySelector('#grecap-form, form[action*="u="]');
   return {
-    ready: !!document.querySelector('[data-field="subject"]'),
-    challenge: !!widget || location.pathname.startsWith('/verify'),
+    ready: !!document.querySelector('[data-field="subject"], [data-bulletin-price]'),
+    challenge: !!widget || path.startsWith('/verify') || path.startsWith('/set/sentinel') || !!form,
+    widget: !!widget,
     state: state || '',
-    captcha: !!document.querySelector('script[src*="recaptcha"], .g-recaptcha')
+    captcha: !!document.querySelector('script[src*="recaptcha"], .g-recaptcha, iframe[src*="recaptcha"]'),
+    title: document.title,
+    url: location.href,
+    text: ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().slice(0, 180)
   };
 })()`
 
@@ -273,6 +288,9 @@ func (v *Viewbull) passChallenge(ctx context.Context) error {
 		challenged bool
 		submitted  bool
 		acted      time.Time
+		stuckSince time.Time
+		last       viewbullPage
+		lastErr    error
 	)
 	timer := time.NewTimer(0)
 	defer timer.Stop()
@@ -282,29 +300,54 @@ func (v *Viewbull) passChallenge(ctx context.Context) error {
 			if challenged {
 				return fmt.Errorf("%s: проверка браузера: %w", v.site.name, ErrBlocked)
 			}
+			// Без проверки страница просто не открылась: в ошибку кладём, что
+			// именно показал браузер, иначе причину не видно в логе.
+			if last.URL != "" {
+				return fmt.Errorf("%s: страница не открылась: %q %s: %q: %w",
+					v.site.name, last.Title, last.URL, last.Text, ctx.Err())
+			}
+			if lastErr != nil {
+				return fmt.Errorf("%s: страница не открылась: %w", v.site.name, lastErr)
+			}
 			return fmt.Errorf("%s: страница не открылась: %w", v.site.name, ctx.Err())
 		case <-timer.C:
 		}
 
 		page, err := chromedp.Run(ctx, chromedp.Evaluate[viewbullPage](viewbullPageJS))
-		if err == nil {
+		if err != nil {
+			lastErr = err
+			timer.Reset(viewbullChallengePoll)
+			continue
+		}
+		last, lastErr = page, nil
+		switch {
+		case page.Ready:
+			return nil
+		case page.Captcha:
+			return fmt.Errorf("%s: проверка браузера: reCAPTCHA (%s): %w", v.site.name, page.URL, ErrBlocked)
+		case page.State == "code":
+			// ALTCHA просит код с картинки или аудио — автоматически не решить.
+			return fmt.Errorf("%s: проверка браузера: код-задача: %w", v.site.name, ErrBlocked)
+		case page.State == "verified":
+			// Подтверждение получено — отправляем форму сразу, не выжидая
+			// паузу; повторяем POST, только если страница не сменилась.
+			if !submitted || time.Since(acted) >= viewbullChallengeStep {
+				submitted = true
+				acted = time.Now()
+				_ = chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](viewbullSubmitJS))
+			}
+		case page.Challenge:
+			challenged = true
 			switch {
-			case page.Ready:
-				return nil
-			case page.Challenge && page.Captcha:
-				return fmt.Errorf("%s: проверка браузера: reCAPTCHA: %w", v.site.name, ErrBlocked)
-			case page.State == "code":
-				// ALTCHA просит код с картинки или аудио — автоматически не решить.
-				return fmt.Errorf("%s: проверка браузера: код-задача: %w", v.site.name, ErrBlocked)
-			case page.State == "verified":
-				// Подтверждение получено — отправляем форму сразу, не выжидая
-				// паузу; повторяем POST, только если страница не сменилась.
-				if !submitted || time.Since(acted) >= viewbullChallengeStep {
-					submitted = true
-					acted = time.Now()
-					_ = chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](viewbullSubmitJS))
-				}
-			case page.Challenge && time.Since(acted) >= viewbullChallengeStep:
+			case page.Widget:
+				stuckSince = time.Time{}
+			case stuckSince.IsZero():
+				stuckSince = time.Now()
+			case time.Since(stuckSince) >= viewbullChallengeStuck:
+				return fmt.Errorf("%s: проверка браузера без ALTCHA (%q %s): %q: %w",
+					v.site.name, page.Title, page.URL, page.Text, ErrBlocked)
+			}
+			if time.Since(acted) >= viewbullChallengeStep {
 				submitted = false
 				acted = time.Now()
 				// Переход на следующую страницу рвёт контекст выполнения —
