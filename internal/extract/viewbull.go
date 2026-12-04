@@ -35,6 +35,12 @@ const (
 	// Антибот площадки умеет не отвечать вовсе: без своего предела такой
 	// запрос съедает весь лимит вызывающего и до браузера дело не доходит.
 	viewbullHTTPAttempt = 15 * time.Second
+	// viewbullChallengePoll — шаг ожидания объявления или проверки.
+	viewbullChallengePoll = 250 * time.Millisecond
+	// viewbullChallengeStep — пауза между действиями на странице проверки:
+	// повторный клик по виджету или отправку формы раньше этого срока не
+	// делаем, чтобы не запускать proof-of-work и POST заново.
+	viewbullChallengeStep = 3 * time.Second
 )
 
 // viewbullSite — то, чем площадки на движке viewbull отличаются друг от друга:
@@ -196,25 +202,120 @@ func (v *Viewbull) fetchBrowser(ctx context.Context, raw string) (string, error)
 		return "", fmt.Errorf("%s: %w", v.site.name, err)
 	}
 
-	// Площадка уводит на /verify с ALTCHA: headless её не проходит, поэтому не
-	// ждём впустую весь таймаут, а сразу сообщаем, что площадка закрыта.
-	challenged, err := chromedp.Run(runCtx, chromedp.Evaluate[bool](
-		`!!document.querySelector('altcha-widget') || location.pathname.startsWith('/verify')`))
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", v.site.name, err)
-	}
-	if challenged {
-		return "", fmt.Errorf("%s: проверка браузера: %w", v.site.name, ErrBlocked)
+	if err := v.passChallenge(runCtx); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("%s: %w", v.site.name, ctx.Err())
+		}
+		return "", err
 	}
 
-	if err := chromedp.Do(runCtx, chromedp.WaitReady(chromedp.CSS(`[data-field="subject"]`))); err != nil {
-		return "", fmt.Errorf("%s: %w", v.site.name, err)
-	}
 	html, err := chromedp.Run(runCtx, chromedp.OuterHTML("html"))
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", v.site.name, err)
 	}
 	return html, nil
+}
+
+// viewbullPage — состояние вкладки: объявление открылось или площадка
+// показывает проверку браузера.
+type viewbullPage struct {
+	Ready     bool   `json:"ready"`     // разметка объявления на месте
+	Challenge bool   `json:"challenge"` // страница /verify или виджет ALTCHA
+	State     string `json:"state"`     // состояние виджета ALTCHA
+	Captcha   bool   `json:"captcha"`   // вместо ALTCHA отдана reCAPTCHA
+}
+
+// viewbullPageJS снимает состояние страницы. Виджет держит состояние в
+// getState(): unverified, verifying, verified, error, expired, code.
+const viewbullPageJS = `(() => {
+  const widget = document.querySelector('altcha-widget');
+  let state = '';
+  try { state = widget && typeof widget.getState === 'function' ? widget.getState() : ''; } catch (e) {}
+  return {
+    ready: !!document.querySelector('[data-field="subject"]'),
+    challenge: !!widget || location.pathname.startsWith('/verify'),
+    state: state || '',
+    captcha: !!document.querySelector('script[src*="recaptcha"], .g-recaptcha')
+  };
+})()`
+
+// viewbullSolveJS запускает проверку ALTCHA. Виджет не считает proof-of-work
+// сам: это делает клик по отметке «Я не робот», поэтому вызываем verify().
+const viewbullSolveJS = `(() => {
+  const widget = document.querySelector('altcha-widget');
+  if (!widget) return 'none';
+  let state = '';
+  try { state = typeof widget.getState === 'function' ? widget.getState() : ''; } catch (e) {}
+  if (state === 'verifying' || state === 'verified') return state;
+  if (typeof widget.verify === 'function') { widget.verify(); return 'verify'; }
+  const box = widget.shadowRoot && widget.shadowRoot.querySelector('input[type="checkbox"], button');
+  if (box) { box.click(); return 'click'; }
+  return 'wait';
+})()`
+
+// viewbullSubmitJS отправляет форму проверки — то же, что нажать «Продолжить»
+// после подтверждения. Кнопка до подтверждения disabled, поэтому шлём форму
+// напрямую: скрытые поля и payload виджета уже внутри неё.
+const viewbullSubmitJS = `(() => {
+  const form = document.querySelector('#grecap-form, form[action*="u="]');
+  if (!form) return false;
+  if (typeof form.requestSubmit === 'function') form.requestSubmit();
+  else form.submit();
+  return true;
+})()`
+
+// passChallenge ждёт страницу объявления. Площадка уводит подозрительный
+// запрос на /verify с ALTCHA: виджет считает proof-of-work только по клику,
+// поэтому браузер, который просто ждёт, видит одну и ту же проверку. Запускаем
+// виджет сами, после подтверждения отправляем форму и ждём объявление.
+func (v *Viewbull) passChallenge(ctx context.Context) error {
+	var (
+		challenged bool
+		submitted  bool
+		acted      time.Time
+	)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			if challenged {
+				return fmt.Errorf("%s: проверка браузера: %w", v.site.name, ErrBlocked)
+			}
+			return fmt.Errorf("%s: страница не открылась: %w", v.site.name, ctx.Err())
+		case <-timer.C:
+		}
+
+		page, err := chromedp.Run(ctx, chromedp.Evaluate[viewbullPage](viewbullPageJS))
+		if err == nil {
+			switch {
+			case page.Ready:
+				return nil
+			case page.Challenge && page.Captcha:
+				return fmt.Errorf("%s: проверка браузера: reCAPTCHA: %w", v.site.name, ErrBlocked)
+			case page.State == "code":
+				// ALTCHA просит код с картинки или аудио — автоматически не решить.
+				return fmt.Errorf("%s: проверка браузера: код-задача: %w", v.site.name, ErrBlocked)
+			case page.State == "verified":
+				// Подтверждение получено — отправляем форму сразу, не выжидая
+				// паузу; повторяем POST, только если страница не сменилась.
+				if !submitted || time.Since(acted) >= viewbullChallengeStep {
+					submitted = true
+					acted = time.Now()
+					_ = chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](viewbullSubmitJS))
+				}
+			case page.Challenge && time.Since(acted) >= viewbullChallengeStep:
+				submitted = false
+				acted = time.Now()
+				// Переход на следующую страницу рвёт контекст выполнения —
+				// ошибку самой отправки не считаем фатальной, следующий шаг
+				// увидит либо объявление, либо ту же проверку.
+				_ = chromedp.Do(ctx, chromedp.Evaluate[chromedp.Void](viewbullSolveJS))
+			}
+		}
+		// Ошибка Evaluate — обычно смена документа: опрашиваем дальше.
+		timer.Reset(viewbullChallengePoll)
+	}
 }
 
 // parseViewbull разбирает страницу объявления. Площадки отдают cp1251, а
